@@ -627,6 +627,43 @@ def test_ghostscript_pdfa_keeps_xmp_only_properties(
         assert name not in not_copied[0]
 
 
+@pytest.mark.parametrize('pdfa_backend', ['ghostscript', 'auto'])
+@pytest.mark.parametrize('has_language', [True, False])
+@pytest.mark.parametrize('direction', ['/R2L', '/R'])
+def test_ghostscript_pdfa_keeps_language_and_viewer_preferences(
+    pdfa_backend, has_language, direction, resources, outdir, outpdf, request
+):
+    if pdfa_backend == 'auto':
+        # Make auto fall back to Ghostscript
+        request.getfixturevalue('no_speculative_pdfa')
+    with pikepdf.open(resources / 'trivial.pdf') as pdf:
+        pdf.Root.Lang = pikepdf.String('ar-SA' if has_language else '')
+        pdf.Root.ViewerPreferences = pikepdf.Dictionary(
+            Direction=pikepdf.Name(direction), DisplayDocTitle=True
+        )
+        pdf.save(outdir / 'input.pdf')
+    check_ocrmypdf(
+        outdir / 'input.pdf',
+        outpdf,
+        '--output-type',
+        'pdfa',
+        '--pdfa-backend',
+        pdfa_backend,
+        '--skip-text',
+        '--plugin',
+        'tests/plugins/tesseract_noop.py',
+    )
+    with pikepdf.open(outpdf) as pdf:
+        # An empty language is replaced by the OCR language
+        assert pdf.Root.Lang == ('ar-SA' if has_language else 'en')
+        expected = pikepdf.Dictionary(DisplayDocTitle=True)
+        if direction == '/R2L':  # /R is not a valid direction
+            expected.Direction = pikepdf.Name.R2L
+        assert pdf.Root.ViewerPreferences == expected
+    report = validate_written(outpdf, '2b')
+    assert report.verdict == 'pass', report.summary()
+
+
 # Ghostscript 10.08 quotes the placeholder title; earlier versions do not
 @pytest.mark.parametrize('gs_title', ['Untitled', "'Untitled'"])
 def test_fix_metadata_removes_ghostscript_untitled(gs_title):
