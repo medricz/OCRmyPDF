@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import pikepdf
-from pikepdf import Dictionary, Name, Pdf, XmpTypeWarning
+from pikepdf import Dictionary, Name, Pdf, String, XmpTypeWarning
 from pikepdf import __version__ as PIKEPDF_VERSION
 from pikepdf.models.metadata import PdfMetadata, decode_pdf_date, encode_pdf_date
 
@@ -340,6 +340,21 @@ def _unset_empty_metadata(meta: PdfMetadata, options, input_subject: str):
             del meta['pdf:Keywords']  # PDF/A and PDF
 
 
+def _copy_missing_catalog_entries(original: Pdf, pdf: Pdf) -> None:
+    """Copy the language and viewer preferences if *pdf* does not have them.
+
+    Ghostscript drops both when it converts to PDF/A.
+    """
+    lang = original.Root.get(Name.Lang)
+    if Name.Lang not in pdf.Root and isinstance(lang, String) and str(lang):
+        pdf.Root.Lang = str(lang)
+    preferences = original.Root.get(Name.ViewerPreferences)
+    if Name.ViewerPreferences not in pdf.Root and isinstance(preferences, Dictionary):
+        pdf.Root.ViewerPreferences = pdf.copy_foreign(
+            original.make_indirect(preferences)
+        )
+
+
 def _set_language(pdf: Pdf, languages: list[str]):
     """Set the language of the PDF."""
     if Name.Lang in pdf.Root or not languages:
@@ -423,6 +438,7 @@ def metadata_fixup(
             _unset_empty_metadata(meta_pdf, options, docinfo['/Subject'])
             unset_keys = keys_before_unset - set(meta_original.keys())
 
+        _copy_missing_catalog_entries(original, pdf)
         _set_language(pdf, options.languages)
         if pdfa_output_type is not None:
             from ocrmypdf.pdfa import prepare_pdfa
