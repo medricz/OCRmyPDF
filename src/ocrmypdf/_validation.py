@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2022 James R. Barlow
+# SPDX-FileCopyrightText: 2026 medricz
 # SPDX-License-Identifier: MPL-2.0
 
 """Validate a work order from API or command line."""
@@ -8,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import os
+import stat
 import sys
 from collections.abc import Sequence
 from collections.abc import Set as AbstractSet
@@ -260,6 +262,26 @@ def create_input_file(options: OcrOptions, work_folder: Path) -> InputFile:
             raise InputFileError(msg) from e
 
 
+def _check_sidecar_location(options: OcrOptions) -> None:
+    """Check that the sidecar can be written, before spending time on OCR."""
+    sidecar = options.sidecar_target if options.sidecar else None
+    if sidecar is None or sidecar.path is None:
+        return
+    path = sidecar.path
+    try:
+        # An existing file, pipe or link can be replaced or written to
+        writable = not stat.S_ISDIR(os.lstat(path).st_mode)
+    except FileNotFoundError:
+        # Don't create it as a test. Another program may be waiting for it.
+        writable = os.access(path.parent, os.W_OK | os.X_OK)
+    except OSError:
+        writable = False
+    if not writable:
+        raise OutputFileAccessError(
+            f"Sidecar file location ({sidecar}) is not a writable file."
+        )
+
+
 def check_requested_output_file(options: OcrOptions) -> None:
     destination = options.output_target
     if destination.kind is IOKind.STDOUT:
@@ -293,6 +315,8 @@ def check_requested_output_file(options: OcrOptions) -> None:
             f"Output file already exists: {destination}\n"
             "To overwrite it, omit the --no-overwrite / -n option."
         )
+
+    _check_sidecar_location(options)
 
 
 def report_output_file_size(

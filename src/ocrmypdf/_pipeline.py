@@ -1928,5 +1928,5 @@ def copy_final(input_file: Path, output_file: IOTarget | PathOrIO) -> None:
             output_path = destination.path
             if _replace_existing_file(input_stream, output_path):
                 return
-            with output_path.open('w+b') as output_stream:
+            with output_path.open('wb') as output_stream:
                 copyfileobj(input_stream, output_stream)
