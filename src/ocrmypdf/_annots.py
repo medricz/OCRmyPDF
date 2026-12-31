@@ -8,8 +8,20 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from copy import copy
 
-from pikepdf import Array, Dictionary, Name, NamePath, NameTree, ObjectSet, Page, Pdf
+from pikepdf import (
+    Array,
+    Dictionary,
+    Name,
+    NamePath,
+    NameTree,
+    Object,
+    ObjectSet,
+    Page,
+    Pdf,
+    Stream,
+)
 
 log = logging.getLogger(__name__)
 
@@ -87,6 +99,67 @@ def remove_broken_goto_annotations(pdf: Pdf) -> bool:
                 )
                 del annot[Name.A][Name.D]
                 modified = True
+
+    return modified
+
+
+def copy_missing_destinations(original: Pdf, pdf: Pdf) -> bool:
+    """Copy named destinations that are missing from a converted PDF.
+
+    Ghostscript turns links to named destinations into explicit ones and drops
+    the names. Links from other files and URLs such as ``file.pdf#chapter.3``
+    still need them. Named destinations that *pdf* already has are left alone.
+
+    Args:
+        original: The PDF before conversion.
+        pdf: The converted PDF, with the same pages.
+
+    Returns:
+        bool: True if the converted PDF was modified, False if not.
+    """
+    modified = False
+    page_numbers = {page.obj.objgen: n for n, page in enumerate(original.pages)}
+    pages = [page.obj for page in pdf.pages]
+
+    def convert(dest: Object | None) -> Array | None:
+        if isinstance(dest, Dictionary):
+            dest = dest.get(Name.D)
+        if (
+            not isinstance(dest, Array)
+            or len(dest) < 2
+            or not isinstance(dest[0], Dictionary)
+        ):
+            return None
+        page_number = page_numbers.get(dest[0].objgen)
+        if page_number is None or page_number >= len(pages):
+            return None  # Points at nothing
+        if any(isinstance(value, (Array, Dictionary, Stream)) for value in dest[1:]):
+            return None  # Not valid
+        # A copy is direct, an indirect value would belong to the original
+        return Array([pages[page_number], *(copy(value) for value in dest[1:])])
+
+    # Strings are looked up in /Names/Dests, name objects in the catalog /Dests
+    # dictionary (ISO 32000-1, 12.3.2.4).
+    old_tree = original.Root.get(NAMES_DESTS)
+    if isinstance(old_tree, Dictionary) and NAMES_DESTS not in pdf.Root:
+        tree = NameTree.new(pdf)
+        for name, dest in NameTree(old_tree).items():
+            if (converted := convert(dest)) is not None:
+                tree[name] = converted
+        names = pdf.Root.get(Name.Names)
+        if not isinstance(names, Dictionary):
+            names = pdf.Root[Name.Names] = Dictionary()
+        names[Name.Dests] = tree.obj
+        modified = True
+
+    old_dests = original.Root.get(Name.Dests)
+    if isinstance(old_dests, Dictionary) and Name.Dests not in pdf.Root:
+        dests = Dictionary()
+        for name, dest in old_dests.items():
+            if (converted := convert(dest)) is not None:
+                dests[name] = converted
+        pdf.Root[Name.Dests] = dests
+        modified = True
 
     return modified
 

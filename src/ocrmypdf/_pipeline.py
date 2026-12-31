@@ -31,7 +31,7 @@ import img2pdf
 import pikepdf
 from PIL import Image, ImageCms, ImageColor, ImageDraw, ImageSequence
 
-from ocrmypdf._annots import page_point_mapper
+from ocrmypdf._annots import copy_missing_destinations, page_point_mapper
 from ocrmypdf._concurrent import Executor
 from ocrmypdf._exec import unpaper
 from ocrmypdf._forms import refresh_appearances, warn_not_updated
@@ -1372,6 +1372,15 @@ def convert_to_pdfa(input_pdf: Path, input_ps_stub: Path, context: PdfContext) -
         ),
         stop_on_soft_error=not options.continue_on_soft_render_error,
     )
+
+    # Ghostscript drops named destinations, which links from other files need.
+    with (
+        pikepdf.open(fix_docinfo_file, conversion_mode='explicit') as original,
+        pikepdf.open(output_file, conversion_mode='explicit') as pdfa,
+    ):
+        if copy_missing_destinations(original, pdfa):
+            output_file = context.get_path('pdfa_destinations.pdf')
+            pdfa.save(output_file)
 
     return output_file
 

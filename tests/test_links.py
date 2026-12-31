@@ -13,7 +13,8 @@ import img2pdf
 import pikepdf
 import pypdfium2 as pdfium
 import pytest
-from pikepdf import Array, Dictionary, Name, Pdf, String
+from pikepdf import Array, Dictionary, Name, NameTree, Pdf, String
+from pikepdf.pdfa import validate_written
 from PIL import Image, ImageDraw
 
 import ocrmypdf
@@ -171,6 +172,51 @@ def test_ghostscript_pdfa_keeps_links(linked_pdf, outpdf):
     with Pdf.open(outpdf) as pdf:
         for annot in pdf.pages[0].Annots:
             assert int(annot.F) & 4, "PDF/A requires the Print flag"
+
+
+@pytest.fixture
+def pdf_with_named_destinations(linked_pdf):
+    """Give the PDF named destinations on both pages and on lost pages."""
+    with Pdf.open(linked_pdf, allow_overwriting_input=True) as pdf:
+        page1, page2 = (page.obj for page in pdf.pages)
+        del page1.Annots  # The Text annotation is not valid in PDF/A
+        lost_page = pdf.make_indirect(Dictionary(Type=Name.Page))
+        tree = NameTree.new(pdf)
+        tree['chapter.1'] = Array([page1, pdf.make_indirect(Name.Fit)])
+        tree['chapter.2'] = Dictionary(D=Array([page2, Name.XYZ, 10, 100, None]))
+        tree['lost'] = Array([lost_page, Name.Fit])
+        tree['removed'] = Array([None, Name.Fit])
+        pdf.Root.Names = Dictionary(Dests=tree.obj)
+        pdf.Root.Dests = Dictionary(
+            Summary=Array([page2, Name.FitH, 50]), Lost=Array([lost_page, Name.Fit])
+        )
+        pdf.save(linked_pdf)
+    return linked_pdf
+
+
+def test_ghostscript_pdfa_keeps_named_destinations(pdf_with_named_destinations, outpdf):
+    """Other files and URLs may link to them, but Ghostscript drops them."""
+    check_ocrmypdf(
+        pdf_with_named_destinations,
+        outpdf,
+        '--skip-text',
+        '--ocr-engine',
+        'none',
+        '--output-type',
+        'pdfa',
+        '--pdfa-backend',
+        'ghostscript',
+    )
+    with Pdf.open(outpdf) as pdf:
+        page1, page2 = (page.obj for page in pdf.pages)
+        tree = NameTree(pdf.Root.Names.Dests)
+        assert set(tree) == {'chapter.1', 'chapter.2'}
+        assert tree['chapter.1'] == Array([page1, Name.Fit])
+        assert tree['chapter.2'] == Array([page2, Name.XYZ, 10, 100, None])
+        assert set(pdf.Root.Dests.keys()) == {'/Summary'}
+        assert pdf.Root.Dests.Summary == Array([page2, Name.FitH, 50])
+    report = validate_written(outpdf, '2b')
+    assert report.verdict == 'pass', report.summary()
 
 
 def _add_hidden_annotation(path: Path, *, unsupported_by_validator: bool) -> None:
