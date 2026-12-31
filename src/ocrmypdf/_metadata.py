@@ -1,4 +1,5 @@
 # SPDX-FileCopyrightText: 2023 James R. Barlow
+# SPDX-FileCopyrightText: 2026 medricz
 # SPDX-License-Identifier: MPL-2.0
 
 """OCRmyPDF page processing pipeline functions."""
@@ -14,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import pikepdf
-from pikepdf import Dictionary, Name, Pdf, XmpTypeWarning
+from pikepdf import Dictionary, Name, Object, Pdf, String, XmpTypeWarning
 from pikepdf import __version__ as PIKEPDF_VERSION
 from pikepdf.models.metadata import PdfMetadata, decode_pdf_date, encode_pdf_date
 
@@ -340,6 +341,41 @@ def _unset_empty_metadata(meta: PdfMetadata, options, input_subject: str):
             del meta['pdf:Keywords']  # PDF/A and PDF
 
 
+def _copy_viewer_preferences(preferences: Object, pdf: Pdf, output_type: str) -> None:
+    """Copy the viewer preferences that pikepdf accepts in PDF/A to *pdf*."""
+    from pikepdf.pdfa import check, prepare
+
+    from ocrmypdf.pdfa import output_type_to_flavour
+
+    flavour = output_type_to_flavour(output_type)
+    with Pdf.new(conversion_mode='explicit') as blank:
+        # Check each entry alone in a PDF that is valid PDF/A without it
+        blank.add_blank_page()
+        prepare(blank, flavour)
+        preferences = blank.copy_foreign(preferences)
+        for key in list(preferences.keys()):
+            blank.Root.ViewerPreferences = Dictionary()
+            blank.Root.ViewerPreferences[key] = preferences[key]
+            if not check(blank, flavour).passed:
+                log.debug('Not copying the viewer preference %r', key)
+                del preferences[key]
+        if len(preferences) > 0:
+            pdf.Root.ViewerPreferences = pdf.copy_foreign(preferences)
+
+
+def _copy_missing_catalog_entries(original: Pdf, pdf: Pdf, output_type: str) -> None:
+    """Copy the language and viewer preferences if *pdf* does not have them.
+
+    Ghostscript drops both when it converts to PDF/A.
+    """
+    lang = original.Root.get(Name.Lang)
+    if Name.Lang not in pdf.Root and isinstance(lang, String) and str(lang):
+        pdf.Root.Lang = str(lang)
+    preferences = original.Root.get(Name.ViewerPreferences)
+    if Name.ViewerPreferences not in pdf.Root and isinstance(preferences, Dictionary):
+        _copy_viewer_preferences(original.make_indirect(preferences), pdf, output_type)
+
+
 def _set_language(pdf: Pdf, languages: list[str]):
     """Set the language of the PDF."""
     if Name.Lang in pdf.Root or not languages:
@@ -423,6 +459,8 @@ def metadata_fixup(
             _unset_empty_metadata(meta_pdf, options, docinfo['/Subject'])
             unset_keys = keys_before_unset - set(meta_original.keys())
 
+        # If Ghostscript's output was not accepted as PDF/A, it is kept as a PDF
+        _copy_missing_catalog_entries(original, pdf, pdfa_output_type or 'auto')
         _set_language(pdf, options.languages)
         if pdfa_output_type is not None:
             from ocrmypdf.pdfa import prepare_pdfa
