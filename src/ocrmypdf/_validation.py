@@ -260,6 +260,21 @@ def create_input_file(options: OcrOptions, work_folder: Path) -> InputFile:
             raise InputFileError(msg) from e
 
 
+def _check_sidecar_location(options: OcrOptions) -> None:
+    """Check that the sidecar can be written, before spending time on OCR."""
+    sidecar = options.sidecar_target if options.sidecar else None
+    if sidecar is None or sidecar.path is None:
+        return
+    path = sidecar.path
+    if os.access(path, os.F_OK) and not path.is_dir():
+        # Can be replaced or written to. Opening it as a test could block a pipe.
+        return
+    if not is_file_writable(path):
+        raise OutputFileAccessError(
+            f"Sidecar file location ({sidecar}) is not a writable file."
+        )
+
+
 def check_requested_output_file(options: OcrOptions) -> None:
     destination = options.output_target
     if destination.kind is IOKind.STDOUT:
@@ -293,6 +308,8 @@ def check_requested_output_file(options: OcrOptions) -> None:
             f"Output file already exists: {destination}\n"
             "To overwrite it, omit the --no-overwrite / -n option."
         )
+
+    _check_sidecar_location(options)
 
 
 def report_output_file_size(
