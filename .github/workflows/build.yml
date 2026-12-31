@@ -9,6 +9,7 @@ on:
       - ci
       - release/*
       - feature/*
+      - ci-test/*
     paths-ignore:
       - README*
   pull_request:
@@ -428,7 +429,7 @@ jobs:
     needs: [wheel_sdist_linux, test_linux, test_macos, test_windows]
     runs-on: ubuntu-latest
     # Run even if a needed job was skipped (e.g. test_macos), but not if one failed
-    if: ${{ !cancelled() && !failure() && github.event_name != 'pull_request' }}
+    if: false
     steps:
       - name: Set image tag to release or branch
         run: echo "DOCKER_IMAGE_TAG=${GITHUB_REF##*/}" >> $GITHUB_ENV
@@ -475,7 +476,7 @@ jobs:
     needs: [wheel_sdist_linux, test_linux, test_macos, test_windows]
     runs-on: ubuntu-latest
     # Run even if a needed job was skipped (e.g. test_macos), but not if one failed
-    if: ${{ !cancelled() && !failure() && github.event_name != 'pull_request' }}
+    if: false
     steps:
       - name: Set image tag to release or branch
         run: echo "DOCKER_IMAGE_TAG=${GITHUB_REF##*/}" >> $GITHUB_ENV
