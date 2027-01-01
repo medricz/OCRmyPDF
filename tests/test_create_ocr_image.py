@@ -1,24 +1,28 @@
 # SPDX-FileCopyrightText: 2026 James R. Barlow
+# SPDX-FileCopyrightText: 2026 medricz
 # SPDX-License-Identifier: MPL-2.0
 
 """Tests for create_ocr_image, especially when it can avoid re-encoding."""
 
 from __future__ import annotations
 
+import shutil
 from types import SimpleNamespace
 
 import pikepdf
 import pytest
 from pikepdf import Dictionary, Name
-from PIL import Image
+from PIL import Image, ImageChops
 from PIL.PngImagePlugin import PngInfo
 
+from ocrmypdf._exec import unpaper
 from ocrmypdf._jobcontext import PageContext, PdfContext
 from ocrmypdf._options import OcrOptions, ProcessingMode
 from ocrmypdf._pipeline import create_ocr_image
 from ocrmypdf._pipelines import _common
 from ocrmypdf.api import setup_plugin_infrastructure
-from ocrmypdf.pdfinfo import PdfInfo
+from ocrmypdf.builtin_plugins.tesseract_ocr import TesseractOcrEngine
+from ocrmypdf.pdfinfo import PageInfo, PdfInfo
 
 # Pillow reads PNG text chunks but only writes the ones it is handed, so a chunk
 # that survives into the OCR image proves the raster file was passed through, and
@@ -182,3 +186,147 @@ def test_redo_masks_visible_text_on_a_page_turned_upright(
         mask = after.convert('L').getbbox()
         five_points = 5 / 72 * after.info['dpi'][0]
     assert mask == pytest.approx(text, abs=five_points)
+
+
+@pytest.fixture
+def scan_with_drawing(tmp_path):
+    """Make a page with a 1-bit scan below the given drawing."""
+
+    def make(drawing: bytes, name: str, **options) -> PageContext:
+        scan = Image.new('1', (300, 400), 1)
+        for y in range(200, 350, 10):
+            scan.paste(0, (50, y, 250, y + 3))
+        workdir = tmp_path / name
+        workdir.mkdir()
+        # The page is a little narrower than the scan at 100 dpi, as if its size
+        # had been rounded
+        with pikepdf.new() as pdf:
+            page = pdf.add_blank_page(page_size=(215.6, 288))
+            image = pdf.make_stream(
+                scan.tobytes(),
+                Type=Name.XObject,
+                Subtype=Name.Image,
+                Width=300,
+                Height=400,
+                BitsPerComponent=1,
+                ColorSpace=Name.DeviceGray,
+            )
+            gradient = Dictionary(
+                ShadingType=2,
+                ColorSpace=Name.DeviceRGB,
+                Coords=[0, 0, 215.6, 0],
+                Function=Dictionary(
+                    FunctionType=2, Domain=[0, 1], C0=[1, 0.5, 0], C1=[0, 0.4, 1], N=1
+                ),
+            )
+            page.Resources = Dictionary(
+                XObject=Dictionary(Im0=image), Shading=Dictionary(Sh1=gradient)
+            )
+            page.Contents = pdf.make_stream(
+                b'q 215.6 0 0 288 0 0 cm /Im0 Do Q ' + drawing
+            )
+            pdf.save(workdir / 'in.pdf')
+        context = PdfContext(
+            OcrOptions(
+                input_file=workdir / 'in.pdf',
+                output_file=workdir / 'out.pdf',
+                mode=ProcessingMode.force,
+                **options,
+            ),
+            workdir,
+            workdir / 'in.pdf',
+            PdfInfo(workdir / 'in.pdf', max_workers=1),
+            setup_plugin_infrastructure([]),
+        )
+        return PageContext(context, 0)
+
+    return make
+
+
+@pytest.mark.parametrize('rasterizer', ['pypdfium', 'ghostscript'])
+@pytest.mark.parametrize('deskew', [False, True])
+def test_gradient_keeps_its_color_but_ocr_image_stays_the_same(
+    scan_with_drawing, monkeypatch, rasterizer, deskew
+):
+    measured = []
+
+    def get_deskew(input_file, _options):
+        with Image.open(input_file) as im:
+            measured.append(im.mode)
+        return 3.0
+
+    monkeypatch.setattr(TesseractOcrEngine, 'get_deskew', staticmethod(get_deskew))
+    drawing = b'q 20 200 170 70 re W n /Sh1 sh Q'
+    options = dict(rasterizer=rasterizer, deskew=deskew)
+    images = _common.make_intermediate_images(
+        scan_with_drawing(drawing, 'gradient', **options), 0
+    )
+    # A second measurement could fail and give another angle
+    assert measured == (['1'] if deskew else [])
+    monkeypatch.setattr(PageInfo, 'has_shading', False, raising=False)
+    expected = _common.make_intermediate_images(
+        scan_with_drawing(drawing, 'ignored', **options), 0
+    )
+
+    with (
+        Image.open(images.visible_image) as visible,
+        Image.open(images.ocr_image) as ocr,
+        Image.open(expected.ocr_image) as expected_ocr,
+    ):
+        assert visible.mode == 'RGB'
+        red, _green, blue = visible.getpixel((60, 75))
+        assert red > blue
+        assert ocr.mode == expected_ocr.mode == '1'
+        assert ocr.size == expected_ocr.size
+        assert ocr.info['dpi'] == expected_ocr.info['dpi']
+        assert not ImageChops.logical_xor(ocr, expected_ocr).getbbox()
+        # Both are turned by the same angle
+        below_gradient = (0, 160, 300, 400)
+        lines, ocr_lines = (
+            im.crop(below_gradient).convert('L').point(lambda p: p < 128).getbbox()
+            for im in (visible, ocr)
+        )
+        assert lines == pytest.approx(ocr_lines, abs=2)
+
+
+@pytest.mark.parametrize('step', ['deskew', 'clean_final'])
+def test_remove_vectors_keeps_visible_vectors(scan_with_drawing, monkeypatch, step):
+    """The images for OCR and for the page must not overwrite each other."""
+    monkeypatch.setattr(
+        unpaper, 'clean', lambda image, output, **kwargs: shutil.copyfile(image, output)
+    )
+    page_context = scan_with_drawing(
+        b'1 0 0 rg 20 200 170 70 re f', 'red', remove_vectors=True, **{step: True}
+    )
+    images = _common.make_intermediate_images(page_context, 0)
+    with Image.open(images.visible_image) as im:
+        assert im.getpixel((im.width // 2, im.height // 5)) == (255, 0, 0)
+
+
+@pytest.mark.parametrize(
+    ('drawing', 'remove_vectors', 'visible'),
+    [
+        (b'q 20 200 170 70 re W n /Sh1 sh Q', False, True),
+        (b'1 0 0 rg 20 200 170 70 re f', True, False),
+    ],
+    ids=['gradient', 'vectors'],
+)
+def test_same_image_if_unpaper_may_move_the_text(
+    scan_with_drawing, monkeypatch, drawing, remove_vectors, visible
+):
+    monkeypatch.setattr(
+        _common, 'preprocess_clean', lambda image, page_context, output_tag='': image
+    )
+    page_context = scan_with_drawing(
+        drawing,
+        'custom',
+        clean_final=True,
+        unpaper_args='--layout single',
+        remove_vectors=remove_vectors,
+    )
+    images = _common.make_intermediate_images(page_context, 0)
+    assert images.ocr_image == images.visible_image
+    with Image.open(images.visible_image) as im:
+        im = im.convert('RGB')
+        white = im.getpixel((im.width // 5, im.height // 5)) == (255, 255, 255)
+    assert white is not visible

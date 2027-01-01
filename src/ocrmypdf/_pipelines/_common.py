@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: 2023 James R. Barlow
 # SPDX-FileCopyrightText: 2026 Sviatoslav Barbutsa
+# SPDX-FileCopyrightText: 2026 medricz
 # SPDX-License-Identifier: MPL-2.0
 
 from __future__ import annotations
@@ -44,7 +45,9 @@ from ocrmypdf._pipeline import (
     finish_output_pdf,
     get_orientation_correction,
     get_pdfinfo,
+    gradients_need_color,
     is_vector_only_page,
+    measure_skew,
     preprocess_clean,
     preprocess_deskew,
     preprocess_remove_background,
@@ -417,14 +420,19 @@ def preprocess(
     remove_background: bool,
     deskew: bool,
     clean: bool,
+    *,
+    skew: float | None = None,
+    output_tag: str = '',
 ) -> Path:
     """Preprocess an image."""
     if remove_background:
         image = preprocess_remove_background(image, page_context)
     if deskew:
-        image = preprocess_deskew(image, page_context)
+        image = preprocess_deskew(
+            image, page_context, angle=skew, output_tag=output_tag
+        )
     if clean:
-        image = preprocess_clean(image, page_context)
+        image = preprocess_clean(image, page_context, output_tag=output_tag)
     return image
 
 
@@ -457,7 +465,16 @@ def make_intermediate_images(
         remove_vectors=False,
     )
 
-    if not any([options.clean, clean_final, options.remove_vectors]):
+    # With custom arguments, unpaper may move the text, and not by the same
+    # distance in two images. OCR and the visible page then need the same one.
+    share_image = clean_final and bool(options.unpaper_args)
+    # Tesseract misses more words on gradients in color or gray than on the
+    # raster that the page has without regard to its gradients
+    needs_ocr_raster = options.remove_vectors or (
+        not lossless and not share_image and gradients_need_color(page_context.pageinfo)
+    )
+
+    if not any([options.clean, clean_final, needs_ocr_raster]):
         ocr_image = preprocess_out = preprocess(
             page_context,
             rasterize_out,
@@ -466,6 +483,19 @@ def make_intermediate_images(
             clean=False,
         )
     else:
+        if needs_ocr_raster:
+            rasterize_ocr_out = rasterize(
+                page_context.raster_source,
+                page_context,
+                correction=orientation_correction,
+                remove_vectors=options.remove_vectors,
+                gradients=False,
+                output_tag='_ocr',
+            )
+        else:
+            rasterize_ocr_out = rasterize_out
+        # Both images must be rotated by the same angle, so measure it only once
+        skew = measure_skew(rasterize_ocr_out, page_context) if deskew else None
         if not lossless:
             preprocess_out = preprocess(
                 page_context,
@@ -473,17 +503,8 @@ def make_intermediate_images(
                 remove_background,
                 deskew,
                 clean=clean_final,
+                skew=skew,
             )
-        if options.remove_vectors:
-            rasterize_ocr_out = rasterize(
-                page_context.raster_source,
-                page_context,
-                correction=orientation_correction,
-                remove_vectors=True,
-                output_tag='_ocr',
-            )
-        else:
-            rasterize_ocr_out = rasterize_out
 
         if (
             preprocess_out
@@ -499,7 +520,11 @@ def make_intermediate_images(
                 remove_background,
                 deskew,
                 clean=options.clean,
+                skew=skew,
+                output_tag='_ocr',
             )
+            if share_image:
+                preprocess_out = ocr_image
     return IntermediateImages(ocr_image=ocr_image, visible_image=preprocess_out)
 
 

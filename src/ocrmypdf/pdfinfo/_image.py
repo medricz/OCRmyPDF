@@ -28,6 +28,7 @@ from pikepdf import (
 from ocrmypdf.helpers import RESOURCES_XOBJECT, Resolution
 from ocrmypdf.pdfinfo._contentstream import (
     ContentsInfo,
+    ShadingMarker,
     TextMarker,
     VectorMarker,
     VisibleTextMarker,
@@ -461,7 +462,7 @@ def _process_content_streams(
     initial_text_render_mode: int = 0,
     initial_glyphless_font: bool = False,
     form_draws: _FormDraws | None = None,
-) -> Iterator[VectorMarker | TextMarker | ImageInfo]:
+) -> Iterator[VectorMarker | ShadingMarker | TextMarker | ImageInfo]:
     """Find all individual instances of images drawn in the container.
 
     Usually the container is a page, but it may also be a Form XObject.
@@ -509,6 +510,8 @@ def _process_content_streams(
 
     if contentsinfo.found_vector:
         yield VectorMarker()
+    if contentsinfo.found_shading:
+        yield ShadingMarker()
     if contentsinfo.found_visible_text:
         yield VisibleTextMarker(contentsinfo.visible_text_inks)
     elif contentsinfo.found_text:
