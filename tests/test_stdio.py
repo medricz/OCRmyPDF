@@ -11,11 +11,11 @@ from subprocess import DEVNULL, PIPE, run
 
 import pytest
 
-from ocrmypdf import _stdoutprotect
+from ocrmypdf import ExitCode, _stdoutprotect
 from ocrmypdf._version import __version__
 from ocrmypdf.helpers import check_pdf
 
-from .conftest import run_ocrmypdf
+from .conftest import check_ocrmypdf, run_ocrmypdf
 
 
 def test_stdin(ocrmypdf_exec, resources, outpdf):
@@ -31,6 +31,35 @@ def test_stdin(ocrmypdf_exec, resources, outpdf):
             'tests/plugins/tesseract_noop.py',
         ]
         run(p_args, capture_output=True, stdin=input_stream, check=True)
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='Windows does not have /dev/fd')
+def test_input_from_pipe(resources, outpdf):
+    """A shell runs ``ocrmypdf <(command) output.pdf`` like this."""
+    read_end, write_end = os.pipe()
+    try:
+        with os.fdopen(write_end, 'wb') as pipe:
+            pipe.write((resources / 'trivial.pdf').read_bytes())
+        check_ocrmypdf(
+            Path(f'/dev/fd/{read_end}'),
+            outpdf,
+            '--plugin',
+            'tests/plugins/tesseract_noop.py',
+        )
+    finally:
+        os.close(read_end)
+
+
+@pytest.mark.skipif(
+    os.name == 'nt' or os.geteuid() == 0, reason='needs a pipe we may not read'
+)
+def test_input_from_unreadable_pipe(tmp_path, outpdf):
+    fifo = tmp_path / 'fifo'
+    os.mkfifo(fifo, mode=0o200)
+    p = run_ocrmypdf(fifo, outpdf)
+    assert p.returncode == ExitCode.input_file
+    assert 'Permission denied' in p.stderr
+    assert 'Traceback' not in p.stderr
 
 
 @pytest.mark.parametrize('stdout_name', ['-', '/dev/stdout'])

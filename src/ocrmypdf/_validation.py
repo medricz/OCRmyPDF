@@ -232,6 +232,17 @@ def create_input_file(options: OcrOptions, work_folder: Path) -> InputFile:
         return InputFile(target, "stream")
     else:
         assert source.path is not None
+        if source.path.is_fifo():
+            # A pipe, such as <(command) in a shell, can be read only once
+            log.info('reading file from pipe')
+            target = work_folder / 'pipe'
+            try:
+                pipe = source.path.open('rb')
+            except OSError as e:
+                raise InputFileError(e) from e
+            with pipe, target.open('wb') as stream_buffer:
+                copyfileobj(pipe, stream_buffer)
+            return InputFile(target, str(source))
         try:
             target = work_folder / 'origin'
             safe_symlink(source.path, target)
