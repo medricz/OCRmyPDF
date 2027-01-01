@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: 2018-2022 James R. Barlow
 # SPDX-FileCopyrightText: 2019 Martin Wind
 # SPDX-FileCopyrightText: 2026 Surfire
+# SPDX-FileCopyrightText: 2027 medricz
 # SPDX-License-Identifier: MPL-2.0
 
 """OCRmyPDF page processing pipeline functions."""
@@ -763,7 +764,7 @@ def calculate_raster_dpi(page_context: PageContext) -> RasterDpi:
 
 
 def _select_raster_device(
-    pageinfo: PageInfo, visible: bool = False
+    pageinfo: PageInfo, visible: bool = False, gradients: bool = True
 ) -> GhostscriptRasterDevice:
     """Choose the minimum raster device that preserves the page's color depth.
 
@@ -774,8 +775,8 @@ def _select_raster_device(
     The same is true of a 1-bit image whose palette is not black and white, or
     that has several channels.
 
-    If the raster will be the visible page, it must also keep the color of text
-    and annotations.
+    If the raster will be the visible page, it must also keep the color of text,
+    annotations and, unless *gradients* is False, gradients.
     """
     colorspaces = [
         GhostscriptRasterDevice.PNGMONOD,
@@ -810,12 +811,24 @@ def _select_raster_device(
         device_idx = at_least(GhostscriptRasterDevice.PNG16M)
 
     if visible:
-        if pageinfo.has_drawn_annotations or Ink.color in pageinfo.visible_text_inks:
+        if (
+            pageinfo.has_drawn_annotations
+            or (gradients and pageinfo.has_shading)
+            or Ink.color in pageinfo.visible_text_inks
+        ):
             device_idx = at_least(GhostscriptRasterDevice.PNG16M)
         elif Ink.gray in pageinfo.visible_text_inks:
             device_idx = at_least(GhostscriptRasterDevice.PNGGRAY)
 
     return colorspaces[device_idx]
+
+
+def gradients_need_color(pageinfo: PageInfo) -> bool:
+    """Return True if only the gradients of a visible page need a color raster."""
+    return pageinfo.has_shading and (
+        _select_raster_device(pageinfo, visible=True)
+        != _select_raster_device(pageinfo, visible=True, gradients=False)
+    )
 
 
 def rasterize(
@@ -824,6 +837,7 @@ def rasterize(
     correction: int = 0,
     output_tag: str = '',
     remove_vectors: bool | None = None,
+    gradients: bool = True,
 ) -> Path:
     """Rasterize a PDF page to a PNG image.
 
@@ -835,6 +849,7 @@ def rasterize(
         remove_vectors: Whether to remove vectors. Defaults to None, which means
             the value from the page context options will be used. If the value
             is True or False, it will override the page context options.
+        gradients: Whether a visible page must keep the color of its gradients.
 
     Returns:
         Path: The output PNG file path.
@@ -846,7 +861,9 @@ def rasterize(
     pageinfo = page_context.pageinfo
 
     device = _select_raster_device(
-        pageinfo, visible=not page_context.options.lossless_reconstruction
+        pageinfo,
+        visible=not page_context.options.lossless_reconstruction,
+        gradients=gradients,
     )
 
     log.debug(
@@ -883,29 +900,43 @@ def preprocess_remove_background(input_file: Path, page_context: PageContext) ->
     return input_file
 
 
-def preprocess_deskew(input_file: Path, page_context: PageContext) -> Path:
+def measure_skew(input_file: Path, page_context: PageContext) -> float:
+    """Return the angle in degrees by which the OCR engine would deskew an image."""
+    ocr_engine = page_context.plugin_manager.get_ocr_engine(
+        options=page_context.options
+    )
+    return ocr_engine.get_deskew(input_file, page_context.options)
+
+
+def preprocess_deskew(
+    input_file: Path,
+    page_context: PageContext,
+    *,
+    angle: float | None = None,
+    output_tag: str = '',
+) -> Path:
     """Deskews the input image using the OCR engine and saves the output to a file.
 
     Args:
         input_file: The input image file to deskew.
         page_context: The context of the page being processed.
+        angle: The angle to rotate by. Measured on the input image if None.
+        output_tag: The output tag. Defaults to ''.
 
     Returns:
         Path: The path to the deskewed image file.
     """
-    output_file = page_context.get_path('pp_deskew.png')
+    output_file = page_context.get_path(f'pp_deskew{output_tag}.png')
     dpi = get_page_square_dpi(page_context, calculate_image_dpi(page_context))
 
-    ocr_engine = page_context.plugin_manager.get_ocr_engine(
-        options=page_context.options
-    )
-    deskew_angle_degrees = ocr_engine.get_deskew(input_file, page_context.options)
+    if angle is None:
+        angle = measure_skew(input_file, page_context)
 
     with Image.open(input_file) as im:
         # According to Pillow docs, .rotate() will automatically use Image.NEAREST
         # resampling if image is mode '1' or 'P'
         deskewed = im.rotate(
-            deskew_angle_degrees,
+            angle,
             resample=Image.Resampling.BICUBIC,
             fillcolor=ImageColor.getcolor('white', mode=im.mode),
         )
@@ -914,9 +945,11 @@ def preprocess_deskew(input_file: Path, page_context: PageContext) -> Path:
     return output_file
 
 
-def preprocess_clean(input_file: Path, page_context: PageContext) -> Path:
+def preprocess_clean(
+    input_file: Path, page_context: PageContext, *, output_tag: str = ''
+) -> Path:
     """Clean the input image using unpaper."""
-    output_file = page_context.get_path('pp_clean.png')
+    output_file = page_context.get_path(f'pp_clean{output_tag}.png')
     dpi = get_page_square_dpi(page_context, calculate_image_dpi(page_context))
     return unpaper.clean(
         input_file,

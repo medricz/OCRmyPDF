@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: 2022 James R. Barlow
 # SPDX-FileCopyrightText: 2026 Himavanth Karpurapu
+# SPDX-FileCopyrightText: 2027 medricz
 # SPDX-License-Identifier: MPL-2.0
 
 from __future__ import annotations
@@ -402,6 +403,19 @@ def test_select_device_visible_page(tmp_path, content, annotation, device):
     pageinfo = pdfinfo.PdfInfo(tmp_path / 'page.pdf')[0]
     assert _select_raster_device(pageinfo, visible=True) == device
     # The page is kept as it is, so its raster is only used for OCR
+    assert _select_raster_device(pageinfo) == GhostscriptRasterDevice.PNGMONOD
+
+
+def test_select_device_gradient(tmp_path):
+    """A gradient needs color, but only if the raster replaces the page."""
+    canvas = Canvas(str(tmp_path / 'page.pdf'), pagesize=(72, 72))
+    canvas.linearGradient(0, 0, 72, 0, [(1, 0, 0), (0, 0, 1)])
+    canvas.save()
+    pageinfo = pdfinfo.PdfInfo(tmp_path / 'page.pdf')[0]
+    assert not pageinfo.has_vector  # It doesn't call for a higher resolution
+    assert _select_raster_device(pageinfo, visible=True) == (
+        GhostscriptRasterDevice.PNG16M
+    )
     assert _select_raster_device(pageinfo) == GhostscriptRasterDevice.PNGMONOD
 
 

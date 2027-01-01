@@ -1,4 +1,5 @@
 # SPDX-FileCopyrightText: 2022 James R. Barlow
+# SPDX-FileCopyrightText: 2027 medricz
 # SPDX-License-Identifier: MPL-2.0
 """PDF content stream interpretation."""
 
@@ -55,6 +56,7 @@ class ContentsInfo(NamedTuple):
     found_text: bool
     name_index: Mapping[str, list[XobjectSettings]]
     visible_text_inks: Set[Ink] = frozenset()
+    found_shading: bool = False
 
     @property
     def found_visible_text(self) -> bool:
@@ -72,6 +74,10 @@ class TextboxInfo(NamedTuple):
 
 class VectorMarker:
     """Sentinel indicating vector drawing operations were found on a page."""
+
+
+class ShadingMarker:
+    """Sentinel indicating a gradient painted with the sh operator was found."""
 
 
 class TextMarker:
@@ -268,6 +274,7 @@ def _interpret_contents(
     inline_images: list[InlineSettings] = []
     name_index = defaultdict(lambda: [])
     found_vector = False
+    found_shading = False
     found_text = False
     visible_text_inks: set[Ink] = set()
     vector_ops = set(['S', 's', 'f', 'F', 'f*', 'B', 'B*', 'b', 'b*'])
@@ -276,7 +283,7 @@ def _interpret_contents(
     color_ops = set(['g', 'rg', 'k', 'cs', 'sc', 'scn'])
     text_state_ops = set(['Tr', 'Tf'])
     operator_whitelist = ' '.join(
-        vector_ops | text_showing_ops | image_ops | color_ops | text_state_ops
+        vector_ops | text_showing_ops | image_ops | color_ops | text_state_ops | {'sh'}
     )
 
     for n, graphobj in enumerate(
@@ -373,6 +380,8 @@ def _interpret_contents(
             inline_images.append(inline)
         elif operator in vector_ops:
             found_vector = True
+        elif operator == 'sh':
+            found_shading = True
         elif operator == 'Tr':
             if (mode := _text_render_mode(operands)) is not None:
                 text_render_mode = mode
@@ -402,6 +411,7 @@ def _interpret_contents(
         found_text=found_text,
         name_index=name_index,
         visible_text_inks=visible_text_inks,
+        found_shading=found_shading,
     )
 
 

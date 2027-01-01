@@ -2,6 +2,7 @@
 
 # SPDX-FileCopyrightText: 2022 James R. Barlow
 # SPDX-FileCopyrightText: 2026 elajeff
+# SPDX-FileCopyrightText: 2027 medricz
 # SPDX-License-Identifier: MPL-2.0
 """Extract information about the content of a PDF."""
 
@@ -26,6 +27,7 @@ from ocrmypdf.exceptions import EncryptedPdfError
 from ocrmypdf.helpers import Resolution
 from ocrmypdf.pdfinfo._contentstream import (
     _INVISIBLE_TEXT_RENDER_MODES,
+    ShadingMarker,
     TextboxInfo,
     TextMarker,
     VectorMarker,
@@ -127,6 +129,7 @@ class PageInfo:
     _has_text: bool | None
     _visible_text_inks: set[Ink]
     _has_drawn_annotations: bool
+    _has_shading: bool
     _has_vector: bool | None
     _images: list[ImageInfo] = []
 
@@ -194,6 +197,7 @@ class PageInfo:
 
         self._visible_text_inks = set()
         self._has_drawn_annotations = check_this_page and _has_drawn_annotations(page)
+        self._has_shading = False
         if check_this_page:
             self._has_vector = False
             self._has_text = False
@@ -203,6 +207,8 @@ class PageInfo:
             ):
                 if isinstance(info, VectorMarker):
                     self._has_vector = True
+                elif isinstance(info, ShadingMarker):
+                    self._has_shading = True
                 elif isinstance(info, TextMarker):
                     self._has_text = True
                     if isinstance(info, VisibleTextMarker):
@@ -257,6 +263,15 @@ class PageInfo:
         Links and pop-ups do not count. False if not or unknown.
         """
         return self._has_drawn_annotations
+
+    @property
+    def has_shading(self) -> bool:
+        """Return True if page has a gradient, False if not or unknown.
+
+        Only gradients painted with the sh operator count. Those that fill a path
+        or text count as vector graphics or colored text.
+        """
+        return self._has_shading
 
     @property
     def has_corrupt_text(self) -> bool:
