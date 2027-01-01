@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: 2022 James R. Barlow
 # SPDX-FileCopyrightText: 2026 Aschenbath
+# SPDX-FileCopyrightText: 2027 medricz
 # SPDX-License-Identifier: MPL-2.0
 """Detailed text position and layout analysis, building on pdfminer.six."""
 
@@ -34,7 +35,14 @@ from pdfminer.pdffont import (
 )
 from pdfminer.pdfinterp import PDFGraphicState, PDFResourceManager, PDFTextState
 from pdfminer.pdfpage import PDFPage
-from pdfminer.pdftypes import dict_value, int_value, list_value, num_value, resolve1
+from pdfminer.pdftypes import (
+    PDFStream,
+    dict_value,
+    int_value,
+    list_value,
+    num_value,
+    resolve1,
+)
 from pdfminer.psexceptions import PSException
 from pdfminer.psparser import LIT, PSLiteral, literal_name
 from pdfminer.utils import Matrix, bbox2str, matrix2str
@@ -174,6 +182,28 @@ class LayoutResourceManager(PDFResourceManager):
         ):
             _use_typographic_descent(font)
         return font
+
+
+class LayoutInterpreter(pdfminer.pdfinterp.PDFPageInterpreter):
+    """Interpret pages whose form XObjects have indirect objects in BBox or Matrix.
+
+    pdfminer.six uses the items of these arrays as numbers without resolving them.
+    """
+
+    def do_Do(self, xobjid_arg: Any) -> None:
+        """Draw an XObject."""
+        name = literal_name(xobjid_arg)
+        xobj = resolve1(self.xobjmap.get(name))
+        if (
+            isinstance(xobj, PDFStream)
+            and xobj.get('Subtype') is LIT('Form')
+            and 'BBox' in xobj
+        ):
+            for key in ('BBox', 'Matrix'):
+                if key in xobj:
+                    xobj.attrs[key] = [resolve1(n) for n in list_value(xobj[key])]
+            self.xobjmap[name] = xobj
+        super().do_Do(xobjid_arg)
 
 
 def _is_undefined_char(s: str) -> bool:
@@ -366,7 +396,7 @@ def get_page_analysis(
             all_texts=True, detect_vertical=True, boxes_flow=disable_boxes_flow
         ),
     )
-    interp = pdfminer.pdfinterp.PDFPageInterpreter(rman, dev)
+    interp = LayoutInterpreter(rman, dev)
 
     try:
         with Path(infile).open('rb') as f:
@@ -451,7 +481,7 @@ class PdfMinerState:
                 all_texts=True, detect_vertical=True, boxes_flow=self.disable_boxes_flow
             ),
         )
-        interp = pdfminer.pdfinterp.PDFPageInterpreter(self.rman, dev)
+        interp = LayoutInterpreter(self.rman, dev)
 
         interp.process_page(page)
 

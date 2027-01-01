@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: 2026 James R. Barlow
 # SPDX-FileCopyrightText: 2026 Aschenbath
+# SPDX-FileCopyrightText: 2027 medricz
 # SPDX-License-Identifier: MPL-2.0
 
 """Tests for ocrmypdf.pdfinfo.layout, our pdfminer.six layout analysis."""
@@ -235,6 +236,24 @@ def test_embedded_font_with_unread_encoding_is_corrupt(tmp_path, in_form):
     pdf = make_font_pdf(tmp_path / 'a.pdf', symbolic_truetype, in_form=in_form)
     (box,) = get_boxes(pdf)
     assert box.is_corrupt
+
+
+@pytest.mark.parametrize(
+    ('key', 'numbers'), [('/BBox', [0, 0, 200, 200]), ('/Matrix', [2, 0, 0, 1.5, 9, 5])]
+)
+def test_indirect_numbers_in_form(tmp_path, key, numbers):
+    """The numbers that place a form can be indirect objects."""
+    path = make_font_pdf(tmp_path / 'form.pdf', bare_helvetica, in_form=True)
+    with pikepdf.open(path) as pdf, pikepdf.explicit_conversion():
+        form = pdf.pages[0].Resources.XObject.X
+        form[key] = pikepdf.Array(numbers)
+        pdf.save(tmp_path / 'direct.pdf')
+        form[key] = pikepdf.Array([pdf.make_indirect(n) for n in numbers])
+        pdf.save(tmp_path / 'indirect.pdf')
+
+    (expected,) = get_boxes(tmp_path / 'direct.pdf')
+    (box,) = get_boxes(tmp_path / 'indirect.pdf')
+    assert box.bbox == expected.bbox
 
 
 @pytest.mark.parametrize('creator', [None, 'PScript5.dll Version 5.2.2'])
