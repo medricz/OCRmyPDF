@@ -1,17 +1,22 @@
 # SPDX-FileCopyrightText: 2022 James R. Barlow
+# SPDX-FileCopyrightText: 2026 medricz
 # SPDX-License-Identifier: MPL-2.0
 """Built-in plugin to implement PDF page rasterization and PDF/A production."""
 
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from enum import StrEnum
+from io import BytesIO
 from pathlib import Path
 from typing import Annotated
 
+from fontTools.cffLib import CFFFontSet
+from fontTools.pens.basePen import NullPen
 from packaging.version import Version
-from pikepdf import Name, ObjectSet, Pdf, PdfError, Stream
+from pikepdf import Dictionary, Name, Object, ObjectSet, Pdf, PdfError, Stream
 from pydantic import BaseModel, Field
 
 from ocrmypdf import hookimpl
@@ -441,6 +446,81 @@ def _repair_gs106_jpeg_corruption(
     return repaired_count > 0
 
 
+# A /FontMatrix [s 0 0 s 0 0] in a CFF font, with s as a real number
+_CFF_FONT_MATRIX = re.compile(
+    rb'(\x1e.{3,12}?)\x8b\x8b\1\x8b\x8b\x0c\x07', flags=re.DOTALL
+)
+
+
+def _repair_cff_font_matrix(font: Object) -> bool:
+    """Repair the /FontMatrix of a CFF font if Ghostscript applied it twice.
+
+    The /Widths show that: they only fit the glyphs without the /FontMatrix.
+    """
+    data = font.FontDescriptor.FontFile3.read_bytes()
+    matrix = _CFF_FONT_MATRIX.search(data)
+    if not matrix:
+        return False
+    fonts = CFFFontSet()
+    fonts.decompile(BytesIO(data), None)
+    top_dict = fonts[0]
+    scale = top_dict.FontMatrix[0] * 1000
+    glyph_widths = []
+    for name in top_dict.CharStrings.keys():
+        glyph = top_dict.CharStrings[name]
+        glyph.draw(NullPen())  # This sets its width
+        glyph_widths.append(glyph.width)
+
+    def all_widths_match(scale: float) -> bool:
+        # Ghostscript rounds the widths
+        return all(
+            any(abs(width - glyph_width * scale) <= 1 for glyph_width in glyph_widths)
+            for width in map(float, font.Widths)
+            if width
+        )
+
+    if all_widths_match(scale) or not all_widths_match(1):
+        return False
+
+    # Write 0.001 with as many digits as before, so that no offset changes
+    number = matrix[1]
+    digits = 'a001'.ljust(2 * len(number) - 3, '0') + 'f'
+    repaired = matrix[0].replace(number, b'\x1e' + bytes.fromhex(digits))
+    font.FontDescriptor.FontFile3.write(
+        data[: matrix.start()] + repaired + data[matrix.end() :]
+    )
+    return True
+
+
+def _repair_cff_font_size(output_pdf_path: Path) -> None:
+    """Repair the size of text in CFF fonts that don't have 1000 units per em.
+
+    Ghostscript applies the /FontMatrix of such a font to the font size. Unless it
+    subsets the font, it also keeps the /FontMatrix, so that viewers apply it again.
+    With 2048 units per em, the text is half as big as it should be.
+    """
+    try:
+        pdf = Pdf.open(output_pdf_path, conversion_mode='explicit')
+    except (OSError, PdfError) as e:
+        log.debug("Could not check the font sizes: %s", e)
+        return
+    repaired_count = 0
+    repaired_pdf_path = output_pdf_path.with_suffix('.repaired.pdf')
+    with pdf:
+        for obj in pdf.objects:
+            if not isinstance(obj, Dictionary) or obj.get(Name.Subtype) != Name.Type1:
+                continue
+            try:
+                repaired_count += _repair_cff_font_matrix(obj)
+            except Exception:  # fontTools raises many types for a damaged font
+                continue
+        if repaired_count > 0:
+            pdf.save(repaired_pdf_path)
+    if repaired_count > 0:
+        repaired_pdf_path.replace(output_pdf_path)
+        log.debug('Repaired the size of %d font(s)', repaired_count)
+
+
 def _check_font_embedding(pdf_pages) -> bool:
     """Warn about fonts Ghostscript will substitute; decide on font subsetting.
 
@@ -524,5 +604,8 @@ def generate_pdfa(
     if ghostscript.jpeg_truncation_bug() and len(pdf_pages) == 1:
         input_pdf = Path(pdf_pages[0])
         _repair_gs106_jpeg_corruption(input_pdf, Path(output_file))
+
+    if not subset_fonts:
+        _repair_cff_font_size(Path(output_file))
 
     return output_file

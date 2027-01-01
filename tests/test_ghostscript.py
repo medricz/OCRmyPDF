@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: 2022 James R. Barlow
 # SPDX-FileCopyrightText: 2026 fernandogzp
+# SPDX-FileCopyrightText: 2026 medricz
 # SPDX-License-Identifier: MPL-2.0
 
 from __future__ import annotations
@@ -16,7 +17,10 @@ from unittest.mock import patch
 
 import img2pdf
 import pikepdf
+import pypdfium2
 import pytest
+from fontTools.fontBuilder import FontBuilder
+from fontTools.misc.psCharStrings import T2CharString
 from packaging.version import Version
 from PIL import Image, UnidentifiedImageError
 
@@ -32,6 +36,7 @@ from ocrmypdf.builtin_plugins.ghostscript import (
     PdfaImageCompression,
     _collect_dctdecode_images,
     _JpegSignature,
+    _repair_cff_font_matrix,
     _repair_gs106_jpeg_corruption,
     _resolve_auto_compression,
 )
@@ -1828,6 +1833,85 @@ def test_nonembedded_fonts_are_subset_in_pdfa(outdir, caplog, no_speculative_pdf
             # A six-letter tag prefix marks a subset font
             assert str(font.BaseFont)[7] == '+', font.BaseFont
     assert (outdir / 'out.pdf').stat().st_size < 60_000
+
+
+def _make_cff_font(pdf, units_per_em, width, notdef_width=0):
+    """Make an embedded CFF font in which A is a square, and B is made of A twice."""
+    builder = FontBuilder(units_per_em, isTTF=False)
+    builder.setupGlyphOrder(['.notdef', 'A', 'B'])
+    square = [
+        width,
+        0,
+        'hmoveto',
+        width,
+        'hlineto',
+        width,
+        'vlineto',
+        -width,
+        'hlineto',
+    ]
+    programs = {
+        '.notdef': [notdef_width, 'endchar'],
+        'A': [*square, 'endchar'],
+        'B': [width, 0, 0, ord('A'), ord('A'), 'endchar'],
+    }
+    glyphs = {name: T2CharString(program=program) for name, program in programs.items()}
+    builder.setupCFF('Square', {}, glyphs, {})
+
+    font = _make_simple_font(pdf, '/Square')
+    font.Subtype = pikepdf.Name.Type1
+    font.FontDescriptor.FontFile3 = pdf.make_stream(
+        builder.font.getTableData('CFF '), Subtype=pikepdf.Name.Type1C
+    )
+    return font
+
+
+@pytest.mark.parametrize('units_per_em', [500, 1000, 2048])
+def test_cff_font_keeps_its_size(outdir, no_speculative_pdfa, units_per_em):
+    """Text in a CFF font must not shrink or grow, whatever its units per em."""
+    with pikepdf.new() as pdf:
+        font = _make_cff_font(pdf, units_per_em, width=units_per_em * 600 // 1000)
+        page = pdf.add_blank_page(page_size=(200, 200))
+        page.Resources = pikepdf.Dictionary(Font=pikepdf.Dictionary(F0=font))
+        page.Contents = pdf.make_stream(b'BT /F0 100 Tf 50 50 Td (B) Tj ET')
+        pdf.save(outdir / 'in.pdf')
+
+    check_ocrmypdf(
+        outdir / 'in.pdf',
+        outdir / 'out.pdf',
+        '--skip-text',
+        '--plugin',
+        'tests/plugins/tesseract_noop.py',
+    )
+
+    with pypdfium2.PdfDocument(outdir / 'out.pdf') as pdf:
+        image = pdf[0].render().to_pil().convert('L')
+    left, top, right, bottom = image.point(lambda pixel: 255 - pixel).getbbox()
+    assert right - left == pytest.approx(60, abs=2)
+    assert bottom - top == pytest.approx(60, abs=2)
+
+
+@pytest.mark.parametrize(
+    ('units_per_em', 'width', 'pdf_width'),
+    [
+        # Rounded, a scaled width can be the same as the unscaled one
+        (1002, 191, 191),
+        # A scaled width can also be the unscaled one of .notdef
+        (2048, 614, 300),
+    ],
+)
+def test_cff_font_with_right_widths_is_not_changed(units_per_em, width, pdf_width):
+    with pikepdf.new() as pdf:
+        font = _make_cff_font(pdf, units_per_em, width, notdef_width=300)
+        # The encoding in the font itself has no glyphs for these codes
+        font.Encoding = pikepdf.Dictionary(
+            Differences=[0, pikepdf.Name.A, pikepdf.Name.B]
+        )
+        font.FirstChar, font.LastChar = 0, 1
+        font.Widths = [pdf_width, pdf_width]
+        before = font.FontDescriptor.FontFile3.read_bytes()
+        assert not _repair_cff_font_matrix(font)
+        assert font.FontDescriptor.FontFile3.read_bytes() == before
 
 
 class TestToUnicodeMultiCharBugVersions:
